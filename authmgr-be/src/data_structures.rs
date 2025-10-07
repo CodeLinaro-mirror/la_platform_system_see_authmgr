@@ -51,7 +51,7 @@ pub struct ClientId(pub Vec<u8>);
 /// Information stored in an authenticated connection established between a pVM and the AuthMgr BE.
 /// This information is re-used when serving multiple requests for authorizing the
 /// clients in the pVM
-pub struct AuthenticatedConnectionState {
+pub struct AuthenticatedConnectionInfo {
     /// Instance id of the pvm
     pub instance_id: Arc<InstanceIdentifier>,
     /// Transport id of the pvm
@@ -70,7 +70,7 @@ pub struct AuthenticatedConnectionState {
     pub authorized_clients: Vec<AuthorizedClient>,
 }
 
-impl AuthenticatedConnectionState {
+impl AuthenticatedConnectionInfo {
     /// Populate the information to be stored in-memory in the connection state
     pub fn new(
         instance_id: Arc<InstanceIdentifier>,
@@ -136,6 +136,20 @@ pub struct DiceArtifacts {
     pub cert_chain: Arc<CertChain>,
     /// DICE poicy
     pub policy: Arc<Policy>,
+}
+
+/// Enum representing the three different outcomes of matching a given DICE policy against the
+/// client's latest DICE chain and comparing the given DICE policy with the client's latest DICE
+/// policy.
+pub enum PolicyMatchingResult {
+    /// The given policy matches the DICE chain and the policy is the latest one
+    Success,
+
+    /// The given policy matches the DICE chain but it is not the latest policy
+    MatchedNotCurrent,
+
+    /// The given policy does not match the DICE chain
+    Failed,
 }
 
 /// Information associated with an authorized client. This information is used to check for
@@ -510,6 +524,13 @@ impl AuthorizedClientsGlobalList {
             .find(|authorized_client| authorized_client.sequence_number == seq_number)
     }
 
+    /// Retrieve an immutable client given the client's unique sequence number
+    pub fn get(&self, seq_number: i64) -> Option<&AuthorizedClientFullDiceArtifacts> {
+        self.authorized_clients_list
+            .iter()
+            .find(|authorized_client| authorized_client.sequence_number == seq_number)
+    }
+
     /// Insert a new entry to the list
     pub fn insert(
         &mut self,
@@ -568,4 +589,14 @@ impl Default for MemoryLimits {
             max_clients_per_pvm: MAX_AUTHORIZED_CLIENTS_PER_CONNECTION,
         }
     }
+}
+
+/// Enum representing the different stages of authentication life cycle for a `RpcConnection`
+pub enum ConnectionAuthState {
+    /// None of the steps of authentication has been completed
+    None,
+    /// Step 1 of phase 1 (i.e. `initAuthentication` has been completed successfully)
+    AuthenticationStarted,
+    /// Phase 1 has been completed successfully
+    AuthenticationCompleted(Box<AuthenticatedConnectionInfo>),
 }
