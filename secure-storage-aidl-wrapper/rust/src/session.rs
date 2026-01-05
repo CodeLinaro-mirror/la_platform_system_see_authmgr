@@ -15,13 +15,14 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 //! Module that implements a session for accessing the secure storage
-use crate::error::{file_op_error_to_storage_error, Result};
-use crate::file::File;
+use crate::error::{file_op_error_to_storage_error, Error, Result};
+use crate::file::{File, OPEN_EXISTING_FOR_READ_ONLY};
 use alloc::string::String;
 use alloc::vec::Vec;
 use android_hardware_security_see_storage::aidl::android::hardware::security::see::storage::{
-    Availability::Availability, Filesystem::Filesystem, ISecureStorage::ISecureStorage,
-    IStorageSession::IStorageSession, Integrity::Integrity, OpenOptions::OpenOptions,
+    Availability::Availability, CreationMode::CreationMode, Filesystem::Filesystem,
+    ISecureStorage::ISecureStorage, IStorageSession::IStorageSession, Integrity::Integrity,
+    OpenOptions::OpenOptions,
 };
 use android_hardware_security_see_storage::binder::Strong;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,13 @@ use log::{debug, trace, warn};
 /// Secure storage service name
 pub const DEFAULT_SECURE_STORAGE_SERVICE_NAME: &str =
     "android.hardware.security.see.storage.ISecureStorage/default";
+
+/// A tamper-detecting filesystem.
+pub const TAMPER_DETECT_EARLY_ACCESS_PERSISTENT_FS: Filesystem = Filesystem {
+    integrity: Integrity::TAMPER_DETECT,
+    availability: Availability::BEFORE_USERDATA,
+    persistent: true,
+};
 
 /// A tamper-proof filesystem.
 pub const TAMPER_PROOF_EARLY_ACCESS_PERSISTENT_FS: Filesystem = Filesystem {
@@ -43,7 +51,7 @@ pub struct Session {
     inner: Strong<dyn IStorageSession>,
     /// Tracks if any write operations (e.g., `write`, `delete_file`)
     /// have been performed during this session. This is thread-safe.
-    pub(crate) is_dirty: AtomicBool,
+    is_dirty: AtomicBool,
 }
 
 impl Session {
@@ -72,17 +80,48 @@ impl Session {
     /// The returned `File` is tied to the lifetime of this session, ensuring it
     /// cannot outlive the transaction it belongs to.
     pub fn open_file<'a>(&'a self, path: &str, options: &OpenOptions) -> Result<File<'a>> {
+        // If the file is being created or truncated, the filesystem state changes immediately.
+        // We must mark the session as dirty so these changes are committed.
+        let modifies_fs = options.truncateOnOpen || options.createMode != CreationMode::NO_CREATE;
         let file = self
             .inner
             .openFile(path, options)
             .map_err(|status| file_op_error_to_storage_error(status, path))?;
+        if modifies_fs {
+            self.mark_dirty();
+        }
         Ok(File::new(file, self))
     }
 
     /// Deletes a file.
     pub fn delete_file(&self, path: &str) -> Result<()> {
-        self.is_dirty.store(true, Ordering::Relaxed);
-        self.inner.deleteFile(path).map_err(|status| file_op_error_to_storage_error(status, path))
+        self.inner
+            .deleteFile(path)
+            .map_err(|status| file_op_error_to_storage_error(status, path))?;
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Reads the entire content of a file with the given `path`.
+    ///
+    /// # Returns
+    /// - `Ok(Some(content))`: The file content as a vector of bytes if the file exists and is read
+    ///   successfully.
+    /// - `Ok(None)`: If the file is not found (`Error::FileNotFound`).
+    /// - `Err(E)`: If any other I/O error occurs during file opening or reading.
+    pub fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        match self.open_file(path, &OPEN_EXISTING_FOR_READ_ONLY) {
+            Ok(file) => file.read_all().map(Some),
+            Err(Error::FileNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes the entire buffer to a file at the given path with the specified open options.
+    pub fn write_file(&self, path: &str, buffer: &[u8], options: &OpenOptions) -> Result<()> {
+        let file = self.open_file(path, options)?;
+        file.write_all_at(0, buffer)?;
+        Ok(())
     }
 
     /// Lists all filenames in the given directory path.
@@ -113,24 +152,36 @@ impl Session {
 
     /// Commit changes
     pub fn commit(&self) -> Result<()> {
-        if self.is_dirty.load(Ordering::Relaxed) {
+        if self.is_dirty.swap(false, Ordering::AcqRel) {
             // TODO(b/433726493): Investigate using `stageChangesForCommitOnAbUpdateComplete` for
-            // commit.
-            // The API allows staging changes during an A/B update, which is safer than a direct
-            // commit.
-            self.inner.commitChanges()?;
-            self.is_dirty.store(false, Ordering::Relaxed);
+            // commit. The API allows staging changes during an A/B update, which is safer than
+            // a direct commit.
+            match self.inner.commitChanges() {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    // CRITICAL: If the commit fails, the session is likely still dirty.
+                    // We must restore the flag to true so a subsequent retry (or drop warning)
+                    // works. We use Release to ensure the restoration is visible.
+                    self.mark_dirty();
+                    Err(e.into())
+                }
+            }
         } else {
             debug!("Session is clean, commit skipped.");
+            Ok(())
         }
-        Ok(())
+    }
+
+    /// Marks the current session as dirty.
+    pub(crate) fn mark_dirty(&self) {
+        self.is_dirty.store(true, Ordering::Release);
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // Warn if the session is still marked as dirty when dropped.
-        if self.is_dirty.load(Ordering::Relaxed) {
+        if self.is_dirty.load(Ordering::Acquire) {
             warn!("storage session dropped with uncommitted changes");
         }
     }
