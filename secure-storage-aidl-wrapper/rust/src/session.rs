@@ -32,7 +32,23 @@ use log::{debug, trace, warn};
 pub const DEFAULT_SECURE_STORAGE_SERVICE_NAME: &str =
     "android.hardware.security.see.storage.ISecureStorage/default";
 
-/// Encapsulate a secure storage session
+/// Encapsulates an `ISecureStorage` binder.
+#[derive(Clone, Debug)]
+pub struct SecureStorage(Strong<dyn ISecureStorage>);
+
+impl SecureStorage {
+    /// Creates a new instance from `ISecureStorage` binder.
+    pub fn new(storage_binder: Strong<dyn ISecureStorage>) -> Self {
+        Self(storage_binder)
+    }
+
+    /// Starts a new secure storage session.
+    pub fn start_session(&self, file_system: &Filesystem) -> Result<Session> {
+        Session::new(&self.0, file_system)
+    }
+}
+
+/// Encapsulate a secure storage session.
 pub struct Session {
     inner: Strong<dyn IStorageSession>,
     /// Tracks if any write operations (e.g., `write`, `delete_file`)
