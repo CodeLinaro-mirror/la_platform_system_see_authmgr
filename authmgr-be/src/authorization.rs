@@ -371,7 +371,7 @@ impl AuthMgrBE {
         client_dice_policy: &[u8],
     ) -> Result<(), Error> {
         let state = match connection.current_mut_auth_state()? {
-            ConnectionAuthState::AuthenticationCompleted(ref mut auth_state) => auth_state,
+            ConnectionAuthState::AuthenticationCompleted(auth_state) => auth_state,
             _ => {
                 return Err(am_err!(
                     ConnectionNotAuthenticated,
