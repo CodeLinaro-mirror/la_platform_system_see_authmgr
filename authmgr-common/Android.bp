@@ -33,26 +33,9 @@ rust_library {
     proc_macros: [
         "libnum_derive",
     ],
-}
-
-rust_library_rlib {
-    name: "libauthmgr_common_nostd",
-    crate_name: "authmgr_common",
-    srcs: ["src/lib.rs"],
-    vendor_available: true,
-    prefer_rlib: true,
-    no_stdlibs: true,
-    rustlibs: [
-        "libauthgraph_core_nostd",
-        "libcoset_nostd",
-        "libdice_policy_nostd",
-        "liblog_rust_nostd",
-        "libnum_traits_nostd",
-        "libthiserror_nostd",
-    ],
-    proc_macros: [
-        "libnum_derive",
-    ],
+    no_std: {
+        enabled: true,
+    },
 }
 
 rust_test {
@@ -69,6 +52,7 @@ rust_test {
         "libcoset",
         "libdice_policy",
         "libdice_policy_builder",
+        "liblog_rust",
         "libnum_traits",
         "libthiserror",
     ],

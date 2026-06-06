@@ -22,12 +22,10 @@
 //! run unit tests using the aforementioned (example) trait implementations.
 extern crate alloc;
 use authgraph_boringssl::{ec::BoringEcDsa, BoringRng};
-use authgraph_core::key::{CertChain, InstanceIdentifier, Policy};
+use authgraph_core::key::{InstanceIdentifier, Policy};
 use authmgr_be::error::Error;
 use authmgr_be::traits::{Device, RawConnection};
-use authmgr_common::{
-    match_dice_chain_with_policy, signed_connection_request::TransportID, CryptoTraitImpl,
-};
+use authmgr_common::{signed_connection_request::TransportID, CryptoTraitImpl};
 use std::collections::HashMap;
 
 pub mod mock_storage;
@@ -63,17 +61,6 @@ impl Device for AuthMgrBeDevice {
         Ok(self.transport_id)
     }
 
-    /// Secure storage invariant: we cannot allow a non-persistent pVM connect to secure storage
-    /// without the secure storage knowing that it is a non-persistent client. Therefore, the
-    /// AuthMgr BE should know whether a given pVM is persistent. In the first version of the
-    /// trusted HAL project, we only support persistent pVM clients, therefore, in the first
-    /// version, this could simply return true. When non-persistent pVMs are supported, it is
-    /// expected that the AuthMgr BE learns via some out-of-band mechanism the instance ids of the
-    /// peristence pVMs on the device.
-    fn is_persistent_instance(&self, instance_id: &InstanceIdentifier) -> Result<bool, Error> {
-        Ok(self.allowed_persistent_instances.contains_key(instance_id))
-    }
-
     /// Connect to the trusted service identified by `service_name` and hand over the client
     /// connection along with the unique client id.
     fn handover_client_connection(
@@ -87,17 +74,9 @@ impl Device for AuthMgrBeDevice {
         Ok(())
     }
 
-    /// Check whether the persistent instance with the given instance id and the dice cert chain is
-    /// allowed to be created.s
-    fn is_persistent_instance_creation_allowed(
-        &self,
-        instance_id: &InstanceIdentifier,
-        dice_chain: &CertChain,
-    ) -> Result<bool, Error> {
-        Ok(match_dice_chain_with_policy(
-            dice_chain,
-            self.allowed_persistent_instances.get(instance_id).unwrap(),
-        )?)
+    fn is_factory_provisioning_allowed(&self) -> Result<bool, Error> {
+        // The mock implementation returns true
+        Ok(true)
     }
 }
 

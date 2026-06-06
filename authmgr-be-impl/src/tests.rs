@@ -19,13 +19,13 @@ use crate::mock_storage::MockPersistentStorage;
 use crate::AuthMgrBeDevice;
 use authgraph_core::key::{CertChain, DiceChainEntry, InstanceIdentifier, Policy};
 use authgraph_core_test::{
-    create_dice_cert_chain_for_guest_os, create_dice_leaf_cert, CdiValues, SAMPLE_INSTANCE_HASH,
+    create_dice_cert_chain_for_guest_os, create_dice_leaf_cert, SAMPLE_INSTANCE_HASH,
     TEST_OS_COMPONENT_NAME,
 };
 use authmgr_be::authorization::AuthMgrBE;
 use authmgr_be::data_structures::MemoryLimits;
 use authmgr_be_test::{test_auth_mgr_protocol_succeeds_single_pvm, Client, PVM};
-use authmgr_common::signed_connection_request::TEMP_AUTHMGR_BE_TRANSPORT_ID;
+use authmgr_common::signed_connection_request::AUTHMGR_BE_TRANSPORT_ID;
 use authmgr_common_util::{
     get_constraint_spec_for_static_trusty_ta, get_constraints_spec_for_trusty_vm,
     policy_for_dice_node,
@@ -40,8 +40,11 @@ const SECURE_STORAGE_SERVICE_NAME: &str = "secure_storage";
 fn test_auth_mgr_protocol_single_pvm() {
     // Create a single persistent pvm with two clients, with the corresponding entries in the
     // AuthMgrBeDevice
-    let (sign_key, cdi_values, dice_cert) =
-        create_dice_cert_chain_for_guest_os(Some(SAMPLE_INSTANCE_HASH), 1);
+    let (sign_key, cdi_values, dice_cert) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        1,
+        true, /*normal mode*/
+    );
     let cert_chain = CertChain::from_slice(&dice_cert).expect("error in decoding the dice cert");
     let pvm_instance_id = cert_chain
         .extract_instance_identifier_in_guest_os_entry()
@@ -67,11 +70,7 @@ fn test_auth_mgr_protocol_single_pvm() {
         transport_id,
     );
 
-    let leaf_cert_bytes_km = create_dice_leaf_cert(
-        CdiValues { cdi_attest: cdi_values.cdi_attest, cdi_seal: cdi_values.cdi_seal },
-        "keymint",
-        1,
-    );
+    let leaf_cert_bytes_km = create_dice_leaf_cert(&cdi_values, "keymint", 1);
     let dice_leaf_km =
         DiceChainEntry::from_slice(&leaf_cert_bytes_km).expect("error in decoding leaf cert");
     let client_constraint_spec_km = get_constraint_spec_for_static_trusty_ta();
@@ -89,7 +88,7 @@ fn test_auth_mgr_protocol_single_pvm() {
     );
     pvm.add_client(km_ta);
 
-    let leaf_cert_bytes_wv = create_dice_leaf_cert(cdi_values, "widevine", 1);
+    let leaf_cert_bytes_wv = create_dice_leaf_cert(&cdi_values, "widevine", 1);
     let dice_leaf_wv =
         DiceChainEntry::from_slice(&leaf_cert_bytes_wv).expect("error in decoding leaf cert");
     let client_constraint_spec_wv = get_constraint_spec_for_static_trusty_ta();
@@ -108,9 +107,9 @@ fn test_auth_mgr_protocol_single_pvm() {
     pvm.add_client(wv_ta);
 
     let mut allowed_persistent_instances = HashMap::<InstanceIdentifier, Policy>::new();
-    allowed_persistent_instances.insert(pvm_instance_id.clone(), dice_policy);
+    allowed_persistent_instances.insert(pvm_instance_id, dice_policy);
 
-    let device = AuthMgrBeDevice::new(TEMP_AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
+    let device = AuthMgrBeDevice::new(AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
 
     let mut authmgr_be = AuthMgrBE::new(
         crate::crypto_trait_impls(),
