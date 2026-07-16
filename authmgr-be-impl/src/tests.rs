@@ -24,7 +24,8 @@ use authgraph_core_test::{
 };
 use authmgr_be::authorization::AuthMgrBE;
 use authmgr_be::data_structures::MemoryLimits;
-use authmgr_be_test::{test_auth_mgr_protocol_succeeds_single_pvm, Client, PVM};
+use authmgr_be::error::ErrorCode;
+use authmgr_be_test::{test_auth_mgr_protocol_succeeds_single_pvm, Client, RpcConnectionInfo, PVM};
 use authmgr_common::signed_connection_request::AUTHMGR_BE_TRANSPORT_ID;
 use authmgr_common_util::{
     get_constraint_spec_for_static_trusty_ta, get_constraints_spec_for_trusty_vm,
@@ -120,4 +121,268 @@ fn test_auth_mgr_protocol_single_pvm() {
     .expect("error in creating AuthMgrBE.");
 
     test_auth_mgr_protocol_succeeds_single_pvm(&mut authmgr_be, pvm);
+}
+
+/// Tests that attempting a NotNormal recovery with a DICE certificate chain signed by a
+/// different root key (e.g., simulating an unauthorized or mismatched recovery image) is
+/// rejected by root constraint verification with `CryptographicVerificationFailed`.
+#[test]
+fn test_not_normal_recovery_with_mismatched_root_key_fails() {
+    // 1. Setup Normal PVM with root CDI = 1
+    let (sign_key, _, dice_cert) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        1,
+        true, /* normal mode */
+    );
+    let cert_chain = CertChain::from_slice(&dice_cert).expect("decode dice cert");
+    let secondary_uuid: [u8; 16] = [
+        0xdf, 0x26, 0x1d, 0x53, 0x37, 0x89, 0x42, 0x4b, 0x8f, 0xeb, 0x7b, 0x80, 0xab, 0xae, 0x00,
+        0x9c,
+    ];
+    let pvm_instance_id =
+        authmgr_be::data_structures::InstanceIdentifier::new_for_test_vm(secondary_uuid);
+    let constraint_spec = get_constraints_spec_for_trusty_vm(TEST_OS_COMPONENT_NAME);
+    let dice_policy = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert, constraint_spec.clone())
+            .expect("build DICE policy")
+            .to_vec()
+            .expect("encode DICE policy"),
+    );
+
+    let transport_id = u16::from_le_bytes([0x08, 0x04]);
+    let crypto_traits = crate::crypto_trait_impls();
+    let mut normal_pvm = PVM::new(
+        cert_chain,
+        dice_policy.clone(),
+        sign_key,
+        crypto_traits.ecdsa,
+        crypto_traits.rng,
+        transport_id,
+    );
+
+    let mut allowed_persistent_instances = HashMap::<InstanceIdentifier, Policy>::new();
+    allowed_persistent_instances.insert(pvm_instance_id.0.to_vec(), dice_policy);
+    let device = AuthMgrBeDevice::new(AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
+
+    let mut authmgr_be = AuthMgrBE::new(
+        crate::crypto_trait_impls(),
+        Box::new(device),
+        Box::new(MockPersistentStorage::new()),
+        MemoryLimits::default(),
+    )
+    .expect("create AuthMgrBE");
+
+    // 2. Complete authentication for the Normal instance so its policy is saved to storage
+    let challenge = authmgr_be
+        .init_authentication(
+            &mut normal_pvm.rpc_connection,
+            &normal_pvm.dice_chain.clone().to_vec().unwrap(),
+            Some(&pvm_instance_id.0),
+        )
+        .expect("init_authentication failed");
+    let signature = normal_pvm.sign_connection_request(challenge).unwrap();
+    authmgr_be
+        .complete_authentication(
+            &mut normal_pvm.rpc_connection,
+            &signature,
+            &normal_pvm.dice_chain_policy.0,
+        )
+        .expect("complete_authentication for Normal PVM failed");
+    authmgr_be
+        .clear_cache_upon_main_connection_close(&mut normal_pvm.rpc_connection)
+        .expect("clear cache on connection close");
+
+    // 3. Create a NotNormal recovery PVM with the same instance hash, but DIFFERENT root CDI = 2
+    let (sign_key_recovery, _, dice_cert_recovery) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        2,     /* mismatched root key */
+        false, /* NotNormal / recovery mode */
+    );
+    let cert_chain_recovery = CertChain::from_slice(&dice_cert_recovery).unwrap();
+    let dice_policy_recovery = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert_recovery, constraint_spec)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    let recovery_transport_id = u16::from_le_bytes([0x08, 0x05]);
+    let recovery_crypto_traits = crate::crypto_trait_impls();
+    let mut recovery_pvm = PVM::new(
+        cert_chain_recovery,
+        dice_policy_recovery,
+        sign_key_recovery,
+        recovery_crypto_traits.ecdsa,
+        recovery_crypto_traits.rng,
+        recovery_transport_id,
+    );
+
+    // 4. Attempt recovery authentication and assert that it fails with
+    // CryptographicVerificationFailed
+    let recovery_challenge = authmgr_be
+        .init_authentication(
+            &mut recovery_pvm.rpc_connection,
+            &recovery_pvm.dice_chain.clone().to_vec().unwrap(),
+            Some(&pvm_instance_id.0),
+        )
+        .expect("init_authentication for recovery PVM failed");
+    let recovery_signature = recovery_pvm.sign_connection_request(recovery_challenge).unwrap();
+
+    let result = authmgr_be.complete_authentication(
+        &mut recovery_pvm.rpc_connection,
+        &recovery_signature,
+        &recovery_pvm.dice_chain_policy.0,
+    );
+
+    assert!(result.is_err(), "NotNormal recovery with mismatched root key should be rejected");
+    assert_eq!(
+        result.unwrap_err().0,
+        ErrorCode::CryptographicVerificationFailed,
+        "Expected CryptographicVerificationFailed error"
+    );
+}
+
+/// Tests that presenting an empty DICE certificate chain (`dice_cert_chain = Some(vec![])`)
+/// during NotNormal recovery fails policy matching with `DicePolicyMatchingFailed`.
+#[test]
+fn test_not_normal_recovery_empty_dice_chain_fails() {
+    // 1. Setup Normal PVM with root CDI = 1
+    let (sign_key, _, dice_cert) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        1,
+        true, /* normal mode */
+    );
+    let cert_chain = CertChain::from_slice(&dice_cert).expect("decode dice cert");
+    let secondary_uuid: [u8; 16] = [
+        0xdf, 0x26, 0x1d, 0x53, 0x37, 0x89, 0x42, 0x4b, 0x8f, 0xeb, 0x7b, 0x80, 0xab, 0xae, 0x00,
+        0x9c,
+    ];
+    let pvm_instance_id =
+        authmgr_be::data_structures::InstanceIdentifier::new_for_test_vm(secondary_uuid);
+    let constraint_spec = get_constraints_spec_for_trusty_vm(TEST_OS_COMPONENT_NAME);
+    let dice_policy = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert, constraint_spec.clone())
+            .expect("build DICE policy")
+            .to_vec()
+            .expect("encode DICE policy"),
+    );
+
+    let transport_id = u16::from_le_bytes([0x08, 0x04]);
+    let crypto_traits = crate::crypto_trait_impls();
+    let mut normal_pvm = PVM::new(
+        cert_chain,
+        dice_policy.clone(),
+        sign_key,
+        crypto_traits.ecdsa,
+        crypto_traits.rng,
+        transport_id,
+    );
+
+    let mut allowed_persistent_instances = HashMap::<InstanceIdentifier, Policy>::new();
+    allowed_persistent_instances.insert(pvm_instance_id.0.to_vec(), dice_policy);
+    let device = AuthMgrBeDevice::new(AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
+
+    let mut authmgr_be = AuthMgrBE::new(
+        crate::crypto_trait_impls(),
+        Box::new(device),
+        Box::new(MockPersistentStorage::new()),
+        MemoryLimits::default(),
+    )
+    .expect("create AuthMgrBE");
+
+    // 2. Complete authentication for Normal instance
+    let challenge = authmgr_be
+        .init_authentication(
+            &mut normal_pvm.rpc_connection,
+            &normal_pvm.dice_chain.clone().to_vec().unwrap(),
+            Some(&pvm_instance_id.0),
+        )
+        .expect("init_authentication failed");
+    let signature = normal_pvm.sign_connection_request(challenge).unwrap();
+    authmgr_be
+        .complete_authentication(
+            &mut normal_pvm.rpc_connection,
+            &signature,
+            &normal_pvm.dice_chain_policy.0,
+        )
+        .expect("complete_authentication for Normal PVM failed");
+    authmgr_be
+        .clear_cache_upon_main_connection_close(&mut normal_pvm.rpc_connection)
+        .expect("clear cache on connection close");
+
+    // 3. Create a NotNormal recovery PVM with an empty DICE cert chain
+    let (sign_key_recovery, _, dice_cert_recovery) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        1,
+        false, /* NotNormal / recovery mode */
+    );
+    let cert_chain_recovery = CertChain::from_slice(&dice_cert_recovery).unwrap();
+    let recovery_crypto_traits = crate::crypto_trait_impls();
+    let leaf_pub_key = cert_chain_recovery.validate(&*recovery_crypto_traits.ecdsa).unwrap();
+    // CBOR encoding for `[1, []]` (version 1 DICE policy with empty node constraints)
+    let empty_dice_policy_cbor = vec![0x82, 0x01, 0x80];
+    let dice_policy_recovery = Policy(empty_dice_policy_cbor);
+    let empty_cert_chain = CertChain {
+        version: cert_chain_recovery.version,
+        root_key: leaf_pub_key,
+        dice_cert_chain: Some(vec![]),
+    };
+    let recovery_transport_id = u16::from_le_bytes([0x08, 0x05]);
+    let mut recovery_pvm = PVM::new(
+        empty_cert_chain.clone(),
+        dice_policy_recovery,
+        sign_key_recovery,
+        recovery_crypto_traits.ecdsa,
+        recovery_crypto_traits.rng,
+        recovery_transport_id,
+    );
+
+    // 4. Attempt recovery authentication; complete fails because empty cert chain fails policy matching
+    let recovery_challenge = authmgr_be
+        .init_authentication(
+            &mut recovery_pvm.rpc_connection,
+            &empty_cert_chain.to_vec().unwrap(),
+            Some(&pvm_instance_id.0),
+        )
+        .expect("init_authentication for recovery PVM failed");
+    let recovery_signature = recovery_pvm.sign_connection_request(recovery_challenge).unwrap();
+
+    let result = authmgr_be.complete_authentication(
+        &mut recovery_pvm.rpc_connection,
+        &recovery_signature,
+        &recovery_pvm.dice_chain_policy.0,
+    );
+
+    assert!(result.is_err(), "NotNormal recovery with empty DICE cert chain must fail");
+    assert_eq!(
+        result.unwrap_err().0,
+        ErrorCode::DicePolicyMatchingFailed,
+        "Expected DicePolicyMatchingFailed error"
+    );
+}
+
+/// Tests that passing an empty CBOR byte slice as a DICE certificate chain to
+/// `init_authentication()` fails immediately with `InvalidDiceCertChain`.
+#[test]
+fn test_init_authentication_empty_dice_chain_fails() {
+    let allowed_persistent_instances = HashMap::<InstanceIdentifier, Policy>::new();
+    let device = AuthMgrBeDevice::new(AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
+
+    let mut authmgr_be = AuthMgrBE::new(
+        crate::crypto_trait_impls(),
+        Box::new(device),
+        Box::new(MockPersistentStorage::new()),
+        MemoryLimits::default(),
+    )
+    .expect("create AuthMgrBE");
+
+    let transport_id = u16::from_le_bytes([0x08, 0x04]);
+    let mut rpc_conn = RpcConnectionInfo::new(transport_id);
+    let result = authmgr_be.init_authentication(&mut rpc_conn, &[], None);
+
+    assert!(result.is_err(), "Empty DICE chain must fail authorization");
+    assert_eq!(
+        result.unwrap_err().0,
+        ErrorCode::InvalidDiceCertChain,
+        "Expected InvalidDiceCertChain error"
+    );
 }

@@ -75,6 +75,14 @@ pub trait Device: Send {
     ///    in the factory provisioning stage)
     fn is_factory_provisioning_allowed(&self) -> Result<bool, Error>;
 
+    /// Check whether the root key in the given DICE chain matches the device UDS public key or is authorized.
+    ///
+    /// Returns `Ok(false)` by default so unauthorized root keys are securely denied unless explicitly
+    /// overridden by a device implementation.
+    fn verify_root_key_authorized(&self, _dice_chain: &CertChain) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// This is an extension point to allow any maintenance tasks to be performed during (re-)boot
     /// of the AuthMgr-BE. An example is deletion of the persistent test-vms, which the default
     /// implementation does.
