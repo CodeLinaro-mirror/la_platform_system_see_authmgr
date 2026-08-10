@@ -605,6 +605,15 @@ impl AuthMgrBE {
         }
     }
 
+    // A helper method for extracting the root entry from a DICE certificate chain.
+    fn extract_dice_chain_root_entry(dice_chain: &CertChain) -> Result<&DiceChainEntry, Error> {
+        dice_chain
+            .dice_cert_chain
+            .as_ref()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| am_err!(InvalidDiceCertChain, "missing root entry in DICE cert chain"))
+    }
+
     // A helper method for creating/updating the instance context in the secure storage and
     // enforcing rollback protection for a persistent pvm.
     fn handle_instance_in_persistent_storage(
@@ -646,6 +655,38 @@ impl AuthMgrBE {
                                 return Err(e);
                             }
                             DiceChainModeForPvm::NotNormal => {
+                                // SECURITY FIX: Ensure the chain shares the same hardware root key
+                                // pinned in the Normal instance's DICE policy before allowing
+                                // NotNormal recovery.
+                                if let Some(root_constraint) =
+                                    instance_ctx.dice_policy.node_constraints_list.first()
+                                {
+                                    let root_entry =
+                                        Self::extract_dice_chain_root_entry(dice_chain)?;
+                                    let root_payload =
+                                        root_entry.payload.full_map.as_ref().ok_or(am_err!(
+                                            InvalidDiceCertChain,
+                                            "missing full_map in root entry"
+                                        ))?;
+                                    authmgr_common::check_constraints_on_node(
+                                        root_constraint,
+                                        root_payload,
+                                    )
+                                    .map_err(|_| {
+                                        am_err!(
+                                            CryptographicVerificationFailed,
+                                            "Fatal: Presenting NotNormal chain root does not \
+                                                match stored Normal root constraint."
+                                        )
+                                    })?;
+                                } else if !self.device.verify_root_key_authorized(dice_chain)? {
+                                    return Err(am_err!(
+                                        CryptographicVerificationFailed,
+                                        "Fatal: Presenting chain root key does not canonicalize \
+                                        byte-equal to device UDS_pub."
+                                    ));
+                                }
+
                                 (
                                     self.handle_instance_with_storage_mode_not_normal(
                                         instance_id,

@@ -24,7 +24,7 @@ use alloc::string::String;
 use authgraph_core::key::{CertChain, DiceChainEntry};
 use authgraph_core::traits::{EcDsa, Rng};
 use coset::{CborSerializable, CoseError};
-pub use dice_policy::{DicePolicy, DICE_POLICY_VERSION};
+pub use dice_policy::{check_constraints_on_node, DicePolicy, DICE_POLICY_VERSION};
 use log::error;
 use thiserror::Error;
 

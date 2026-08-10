@@ -74,6 +74,8 @@ pub enum ErrorCode {
     InternalError = -19,
     /// Unimplemented
     Unimplemented = -20,
+    /// Cryptographic verification failed
+    CryptographicVerificationFailed = -21,
 }
 
 impl From<AGError> for Error {
