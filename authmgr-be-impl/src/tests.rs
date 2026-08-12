@@ -33,6 +33,14 @@ use authmgr_common_util::{
 };
 use coset::CborSerializable;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use authmgr_be::data_structures::{
+    PersistentInstanceContext, StorageModeForPvm, VERSION_PERSISTENT_INSTANCE_CONTEXT,
+};
+use authmgr_be::error::Error;
+use authmgr_be::traits::{Device, PersistentStorage, RawConnection, Storage, WriteMode};
+use authmgr_common::DicePolicy;
 
 const HWCRYPTO_SERVICE_NAME: &str = "hwcrypto";
 const SECURE_STORAGE_SERVICE_NAME: &str = "secure_storage";
@@ -384,5 +392,128 @@ fn test_init_authentication_empty_dice_chain_fails() {
         result.unwrap_err().0,
         ErrorCode::InvalidDiceCertChain,
         "Expected InvalidDiceCertChain error"
+    );
+}
+
+struct PostFactoryTestDevice;
+
+impl Device for PostFactoryTestDevice {
+    fn get_self_transport_id(
+        &self,
+    ) -> Result<authmgr_common::signed_connection_request::TransportID, Error> {
+        Ok(AUTHMGR_BE_TRANSPORT_ID)
+    }
+    fn handover_client_connection(
+        &self,
+        _service_name: &str,
+        _seq_num: i64,
+        _conn: Box<dyn RawConnection>,
+        _is_persistent: bool,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    fn is_factory_provisioning_allowed(&self) -> Result<bool, Error> {
+        Ok(false) // Simulated post-factory device
+    }
+    fn do_maintenance_during_boot(
+        &mut self,
+        _storage: &mut dyn PersistentStorage,
+    ) -> Result<(), Error> {
+        // Protect pre-seeded test VM context on boot
+        // (prevents deletion of IDs returning true for is_test())
+        Ok(())
+    }
+}
+
+#[test]
+fn test_notnormal_chain_skips_factory_gate() {
+    // Target the explicit Security VM Instance Identifier (MSB 0x80 set).
+    // Using new_for_test_vm conveniently sets the persistent flag while making
+    // the ID recognizable for the test's maintenance override.
+    let victim_id = authmgr_be::data_structures::InstanceIdentifier::new_for_test_vm([
+        0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ]);
+
+    // Build Security VM's legitimate Normal policy (Key #1) and pre-seed MockStorage
+    let (_, _, dice_cert_normal) =
+        create_dice_cert_chain_for_guest_os(Some(SAMPLE_INSTANCE_HASH), 1, true /* Normal */);
+    let constraint_spec_normal = get_constraints_spec_for_trusty_vm(TEST_OS_COMPONENT_NAME);
+    let dice_policy_normal = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert_normal, constraint_spec_normal)
+            .expect("failed to build DICE policy")
+            .to_vec()
+            .expect("failed to encode DICE policy"),
+    );
+
+    let mut mock_storage = MockPersistentStorage::new();
+    let normal_path = mock_storage
+        .build_storage_file_path_for_instance(&victim_id, &StorageModeForPvm::Normal)
+        .expect("failed to build storage file path");
+    let normal_ctx = PersistentInstanceContext {
+        version: VERSION_PERSISTENT_INSTANCE_CONTEXT,
+        sequence_number: 1,
+        dice_policy: Arc::new(DicePolicy::from_slice(&dice_policy_normal.0).unwrap()),
+    };
+    mock_storage
+        .write(
+            &normal_path,
+            &normal_ctx.to_bytes().expect("failed to serialize context"),
+            WriteMode::CreateExclusive,
+        )
+        .expect("failed to seed storage with SECURITY_VM_INSTANCE_ID");
+
+    let mut authmgr_be = AuthMgrBE::new(
+        crate::crypto_trait_impls(),
+        Box::new(PostFactoryTestDevice),
+        Box::new(mock_storage),
+        MemoryLimits::default(),
+    )
+    .expect("error in creating AuthMgrBE.");
+
+    // Construct forged self-signed NotNormal chain targeting victim_id with key #2
+    let (sign_key_forged, _, dice_cert_forged) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        2,     /* different root key / CDI */
+        false, /* mode = NotNormal */
+    );
+    let cert_chain_forged =
+        CertChain::from_slice(&dice_cert_forged).expect("error in decoding the dice cert");
+    let constraint_spec_forged = get_constraints_spec_for_trusty_vm(TEST_OS_COMPONENT_NAME);
+    let dice_policy_forged = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert_forged, constraint_spec_forged)
+            .expect("failed to build DICE policy")
+            .to_vec()
+            .expect("failed to encode DICE policy"),
+    );
+
+    let mut pvm_forged = PVM::new(
+        cert_chain_forged,
+        dice_policy_forged,
+        sign_key_forged,
+        crate::crypto_trait_impls().ecdsa,
+        crate::crypto_trait_impls().rng,
+        u16::from_le_bytes([0x08, 0x04]),
+    );
+
+    // Attempt authentication post-factory targeting victim_id with NotNormal forged chain
+    let challenge = authmgr_be
+        .init_authentication(&mut pvm_forged.rpc_connection, &dice_cert_forged, Some(&victim_id.0))
+        .expect("init_auth failed");
+    let signature =
+        pvm_forged.sign_connection_request(challenge).expect("signing connection request failed");
+
+    let result = authmgr_be.complete_authentication(
+        &mut pvm_forged.rpc_connection,
+        &signature,
+        &pvm_forged.dice_chain_policy.0,
+    );
+
+    // Verify that complete_authentication with a NotNormal forged chain is rejected on
+    // a post-factory device with CryptographicVerificationFailed
+    assert!(
+        matches!(result, Err(Error(ErrorCode::CryptographicVerificationFailed, _))),
+        "Expected complete_authentication to fail with CryptographicVerificationFailed, got: {:?}",
+        result
     );
 }
