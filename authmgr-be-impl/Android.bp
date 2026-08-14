@@ -44,6 +44,7 @@ rust_test {
         "libauthmgr_common",
         "libauthmgr_common_util",
         "libcoset",
+        "libdice_policy",
         "libdice_policy_builder",
     ],
 }

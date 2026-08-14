@@ -762,6 +762,13 @@ impl AuthMgrBE {
                     "the DICE chain doesn't match the stored DICE policy."
                 ));
             }
+            policy_for_validation.check_policy_update_monotonicity(given_policy).map_err(|e| {
+                am_err!(
+                    InvalidDicePolicy,
+                    "the updated DICE policy is not a monotonic update of the stored policy: {}",
+                    e
+                )
+            })?;
             policy_needs_update = true;
         }
         // Check for duplicated auth attempts using sequence number
@@ -1100,6 +1107,13 @@ impl AuthMgrBE {
                     "the client's DICE leaf certificate doesn't match the stored DICE policy"
                 ));
             }
+            policy_for_validation.check_policy_update_monotonicity(given_policy).map_err(|e| {
+                am_err!(
+                    InvalidDicePolicy,
+                    "the updated client DICE policy is not a monotonic update of the stored policy: {}",
+                    e
+                )
+            })?;
             // Update the client policy in the storage only for the two allowed combinations of the
             // dice_chain_mode and storage_mode (i.e. [dice_chain_mode = Normal,
             // storage_mode = Normal] and [dice_chain_mode = NotNormal, storage_mode = NotNormal]).

@@ -24,7 +24,7 @@ use authgraph_core_test::{
 };
 use authmgr_be::authorization::AuthMgrBE;
 use authmgr_be::data_structures::MemoryLimits;
-use authmgr_be::error::ErrorCode;
+use authmgr_be::error::{Error, ErrorCode};
 use authmgr_be_test::{test_auth_mgr_protocol_succeeds_single_pvm, Client, RpcConnectionInfo, PVM};
 use authmgr_common::signed_connection_request::AUTHMGR_BE_TRANSPORT_ID;
 use authmgr_common_util::{
@@ -32,13 +32,13 @@ use authmgr_common_util::{
     policy_for_dice_node,
 };
 use coset::CborSerializable;
+use dice_policy::NodeConstraints;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use authmgr_be::data_structures::{
     PersistentInstanceContext, StorageModeForPvm, VERSION_PERSISTENT_INSTANCE_CONTEXT,
 };
-use authmgr_be::error::Error;
 use authmgr_be::traits::{Device, PersistentStorage, RawConnection, Storage, WriteMode};
 use authmgr_common::DicePolicy;
 
@@ -344,7 +344,8 @@ fn test_not_normal_recovery_empty_dice_chain_fails() {
         recovery_transport_id,
     );
 
-    // 4. Attempt recovery authentication; complete fails because empty cert chain fails policy matching
+    // 4. Attempt recovery authentication; complete fails because empty
+    // cert chain fails policy matching
     let recovery_challenge = authmgr_be
         .init_authentication(
             &mut recovery_pvm.rpc_connection,
@@ -424,6 +425,57 @@ impl Device for PostFactoryTestDevice {
         Ok(())
     }
 }
+
+#[derive(Clone, Default)]
+struct SharedMockStorage(std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>);
+
+impl authmgr_be::traits::Storage for SharedMockStorage {
+    fn read(&self, file_path: &str) -> Result<Option<Vec<u8>>, Error> {
+        let map = self.0.lock().unwrap();
+        Ok(map.get(file_path).cloned())
+    }
+
+    fn write(
+        &mut self,
+        file_path: &str,
+        data: &[u8],
+        write_mode: authmgr_be::traits::WriteMode,
+    ) -> Result<(), Error> {
+        let mut map = self.0.lock().unwrap();
+        match write_mode {
+            authmgr_be::traits::WriteMode::CreateExclusive => {
+                if map.contains_key(file_path) {
+                    return Err(authmgr_be::am_err!(InternalError, "already exists"));
+                }
+                map.insert(file_path.to_string(), authmgr_be::try_to_vec(data)?);
+                Ok(())
+            }
+            authmgr_be::traits::WriteMode::OverwriteExisting => {
+                if let std::collections::hash_map::Entry::Occupied(mut e) =
+                    map.entry(file_path.to_string())
+                {
+                    e.insert(authmgr_be::try_to_vec(data)?);
+                    Ok(())
+                } else {
+                    Err(authmgr_be::am_err!(InternalError, "not found"))
+                }
+            }
+        }
+    }
+
+    fn list_file_names(&self) -> Result<Vec<String>, Error> {
+        let map = self.0.lock().unwrap();
+        Ok(map.keys().cloned().collect())
+    }
+
+    fn delete_file(&mut self, file_path: &str) -> Result<(), Error> {
+        let mut map = self.0.lock().unwrap();
+        map.remove(file_path).ok_or(authmgr_be::am_err!(InternalError, "not found"))?;
+        Ok(())
+    }
+}
+
+impl authmgr_be::traits::PersistentStorage for SharedMockStorage {}
 
 #[test]
 fn test_notnormal_chain_skips_factory_gate() {
@@ -516,4 +568,141 @@ fn test_notnormal_chain_skips_factory_gate() {
         "Expected complete_authentication to fail with CryptographicVerificationFailed, got: {:?}",
         result
     );
+}
+
+#[test]
+fn test_degenerate_dice_policy_does_not_overwrite_stored_policy() {
+    use authmgr_be::traits::Storage;
+
+    // 1. Create a persistent pVM with valid DICE cert chain and valid policy.
+    let (sign_key, _cdi_values, dice_cert) = create_dice_cert_chain_for_guest_os(
+        Some(SAMPLE_INSTANCE_HASH),
+        1,
+        true, /*normal mode*/
+    );
+    let cert_chain = CertChain::from_slice(&dice_cert).expect("error in decoding the dice cert");
+    let _pvm_instance_id = cert_chain
+        .extract_instance_identifier_in_guest_os_entry()
+        .expect("error in extracting instance id")
+        .unwrap();
+    let constraint_spec = get_constraints_spec_for_trusty_vm(TEST_OS_COMPONENT_NAME);
+
+    let valid_dice_policy = Policy(
+        dice_policy_builder::policy_for_dice_chain(&dice_cert, constraint_spec)
+            .expect("failed to build DICE policy for pvm")
+            .to_vec()
+            .expect("failed to encode DICE policy for pvm"),
+    );
+
+    let transport_id = u16::from_le_bytes([0x08, 0x04]);
+    let crypto_traits = crate::crypto_trait_impls();
+    let mut pvm = PVM::new(
+        cert_chain.clone(),
+        valid_dice_policy.clone(),
+        sign_key,
+        crypto_traits.ecdsa,
+        crypto_traits.rng,
+        transport_id,
+    );
+
+    let secondary_uuid: [u8; 16] = [
+        0xdf, 0x26, 0x1d, 0x53, 0x37, 0x89, 0x42, 0x4b, 0x8f, 0xeb, 0x7b, 0x80, 0xab, 0xae, 0x00,
+        0x9c,
+    ];
+    let instance_id =
+        authmgr_be::data_structures::InstanceIdentifier::new_for_test_vm(secondary_uuid);
+
+    // Register instance policy in device allowed_persistent_instances
+    let mut allowed_persistent_instances = HashMap::<InstanceIdentifier, Policy>::new();
+    allowed_persistent_instances.insert(instance_id.0.to_vec(), valid_dice_policy.clone());
+
+    let device = AuthMgrBeDevice::new(AUTHMGR_BE_TRANSPORT_ID, allowed_persistent_instances);
+    let shared_storage = SharedMockStorage::default();
+
+    let mut authmgr_be = AuthMgrBE::new(
+        crate::crypto_trait_impls(),
+        Box::new(device),
+        Box::new(shared_storage.clone()),
+        MemoryLimits::default(),
+    )
+    .expect("error in creating AuthMgrBE.");
+
+    // Initial authentication run storing valid_dice_policy in persistent storage.
+    let challenge = authmgr_be
+        .init_authentication(
+            &mut pvm.rpc_connection,
+            &pvm.dice_chain.clone().to_vec().expect("error in encoding the DICE chain"),
+            Some(&instance_id.0),
+        )
+        .expect("init_auth 1 failed");
+    let signature =
+        pvm.sign_connection_request(challenge).expect("signing connection request failed");
+
+    authmgr_be
+        .complete_authentication(&mut pvm.rpc_connection, &signature, &valid_dice_policy.0)
+        .expect("complete_auth 1 failed");
+
+    // Close main connection to clear cache
+    authmgr_be
+        .clear_cache_upon_main_connection_close(&mut pvm.rpc_connection)
+        .expect("clear cache failed");
+
+    // Construct a degenerate DICE policy consisting of N empty NodeConstraints arrays
+    // Plus 2 accounts for the version and root public key header nodes in
+    // ExplicitKeyDiceCertChain CBOR array.
+    let cert_chain_len = cert_chain.dice_cert_chain.as_ref().map_or(0, |v| v.len()) + 2;
+    let degenerate_dice_policy = authmgr_common::DicePolicy {
+        version: authmgr_common::DICE_POLICY_VERSION,
+        node_constraints_list: vec![NodeConstraints(vec![].into_boxed_slice()); cert_chain_len]
+            .into_boxed_slice(),
+    };
+    let degenerate_policy_bytes =
+        degenerate_dice_policy.clone().to_vec().expect("failed to encode degenerate dice policy");
+
+    // Re-authenticate pVM, sending degenerate_policy_bytes over RPC
+    let challenge2 = authmgr_be
+        .init_authentication(
+            &mut pvm.rpc_connection,
+            &pvm.dice_chain.clone().to_vec().expect("error in encoding the DICE chain"),
+            Some(&instance_id.0),
+        )
+        .expect("init_auth 2 failed");
+    let signature2 =
+        pvm.sign_connection_request(challenge2).expect("signing connection request 2 failed");
+
+    let res = authmgr_be.complete_authentication(
+        &mut pvm.rpc_connection,
+        &signature2,
+        &degenerate_policy_bytes,
+    );
+    assert!(
+        matches!(res, Err(Error(ErrorCode::InvalidDicePolicy, _))),
+        "complete_auth 2 should fail with InvalidDicePolicy due to \
+         non-monotonic policy update, got: {:?}",
+        res
+    );
+
+    // Read stored policy from persistent storage and verify it was not overwritten with
+    // degenerate policy
+    let storage_file_path = shared_storage
+        .build_storage_file_path_for_instance(
+            &instance_id,
+            &authmgr_be::data_structures::StorageModeForPvm::Normal,
+        )
+        .expect("failed to build storage file path");
+
+    let stored_bytes = shared_storage
+        .read(&storage_file_path)
+        .expect("failed to read storage")
+        .expect("stored instance context file not found");
+
+    let stored_context =
+        authmgr_be::data_structures::PersistentInstanceContext::from_bytes(&stored_bytes)
+            .expect("failed to deserialize stored instance context");
+
+    let expected_valid_policy = authmgr_common::DicePolicy::from_slice(&valid_dice_policy.0)
+        .expect("failed to decode valid policy");
+
+    assert_eq!(*stored_context.dice_policy, expected_valid_policy);
+    assert_ne!(*stored_context.dice_policy, degenerate_dice_policy);
 }
